@@ -63,21 +63,29 @@ function runSimulation(
     weatherAdjustedDelay * (0.6 + regressorWeight * 2) * (0.5 + normBetweenness)
   );
 
-  const neighborIds = new Set<string>();
+  // Per-neighbor edge strength (how often delays actually propagate along
+  // that specific route) differentiates neighbors far more than their
+  // aggregate risk score alone would.
+  const neighborEdges = new Map<string, GraphEdge>();
   for (const e of edges) {
-    if (e.source === station.id) neighborIds.add(e.target);
-    if (e.target === station.id) neighborIds.add(e.source);
+    if (e.source === station.id) neighborEdges.set(e.target, e);
+    else if (e.target === station.id) neighborEdges.set(e.source, e);
   }
 
-  const affectedStations = Array.from(neighborIds)
-    .map((id) => nodesById.get(id))
-    .filter((n): n is GraphNode => Boolean(n))
-    .sort((a, b) => b.risk_score - a.risk_score)
-    .slice(0, 5)
-    .map((n) => ({
-      station: n,
-      likelihood: Math.min(cascadeProbability * (0.5 + n.risk_score / 150), 0.98),
-    }));
+  const affectedStations = Array.from(neighborEdges.entries())
+    .map(([id, edge]) => {
+      const neighbor = nodesById.get(id);
+      if (!neighbor) return null;
+      const edgeStrength = Math.min(edge.cascade_frequency * 2, 1);
+      const likelihood = Math.min(
+        cascadeProbability * (0.35 + edgeStrength * 0.9 + neighbor.risk_score / 250),
+        0.98
+      );
+      return { station: neighbor, likelihood };
+    })
+    .filter((entry): entry is { station: GraphNode; likelihood: number } => entry !== null)
+    .sort((a, b) => b.likelihood - a.likelihood)
+    .slice(0, 5);
 
   return { cascadeProbability, estimatedPropagatedDelay, affectedStations };
 }
@@ -217,7 +225,7 @@ export default function SimulatorPanel({ nodes, edges, modelPerformance }: Simul
                   >
                     <span className="text-slate-200">{station.station_name}</span>
                     <Badge tone={likelihood > 0.6 ? "high" : likelihood > 0.35 ? "medium" : "low"}>
-                      {(likelihood * 100).toFixed(0)}%
+                      {(likelihood * 100).toFixed(1)}%
                     </Badge>
                   </li>
                 ))}
