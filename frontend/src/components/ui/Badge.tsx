@@ -1,7 +1,8 @@
 import clsx from "clsx";
 import type { ReactNode } from "react";
 
-type BadgeTone = "low" | "medium" | "high" | "critical" | "neutral";
+export type RiskTone = "low" | "medium" | "high" | "critical";
+type BadgeTone = RiskTone | "neutral";
 
 interface BadgeProps {
   children: ReactNode;
@@ -16,7 +17,7 @@ const TONE_CLASSES: Record<BadgeTone, string> = {
   neutral: "bg-slate-500/10 text-slate-300 ring-slate-500/20",
 };
 
-export function riskTone(score: number): BadgeTone {
+export function riskTone(score: number): RiskTone {
   if (score >= 85) return "critical";
   if (score >= 70) return "high";
   if (score >= 40) return "medium";
