@@ -131,3 +131,146 @@ for i in range(150):
 trains_df = pd.DataFrame(train_rows)
 trains_df.to_csv("data/trains.csv", index=False)
 print(f"Trains: {len(trains_df)} records")
+
+# -- RUNNING STATUS WITH CASCADE INJECTION ---------------------------------------
+
+NORTH_INDIA_STATIONS = {
+    "S001","S010","S016","S017","S018","S019","S032","S033","S034"
+}
+COASTAL_STATIONS = {
+    "S003","S004","S013","S014","S020","S021","S022","S024","S025",
+    "S027","S036","S037","S038","S039"
+}
+
+def get_weather(station_id, month):
+    # Fog: Nov-Feb, North India
+    if month in [11,12,1,2] and station_id in NORTH_INDIA_STATIONS:
+        return "fog" if random.random() < 0.45 else "clear"
+    # Cyclone: Oct-Nov, coastal
+    if month in [10,11] and station_id in COASTAL_STATIONS:
+        return "cyclone" if random.random() < 0.12 else "rain"
+    # General rain: Jun-Sep
+    if month in [6,7,8,9]:
+        return "rain" if random.random() < 0.35 else "clear"
+    return "clear"
+
+def compute_delay(train_type, station_id, month, junction_complexity,
+                  weather, is_peak):
+    cfg = TRAIN_TYPES[train_type]
+    base = np.random.normal(cfg["mean_delay"], cfg["std_delay"])
+    base = max(base, -10)  # allow up to 10 min early
+    if is_peak:
+        base *= 1.4
+    if weather == "fog":
+        base *= 2.1
+    elif weather == "cyclone":
+        base *= 3.2
+    elif weather == "rain":
+        base *= 1.3
+    base *= (1 + 0.15 * junction_complexity)
+    return int(base)
+
+station_complexity = {
+    r["station_id"]: r["junction_complexity"] for _, r in stations_df.iterrows()
+}
+
+START_DATE = datetime(2024, 1, 1)
+records = []
+record_id = 1
+PEAK_MONTHS = {5, 6, 10, 11, 12}
+
+print("Generating running status records (this takes ~60 seconds)...")
+
+for day_offset in range(90):
+    current_date = START_DATE + timedelta(days=day_offset)
+    month = current_date.month
+    dow = current_date.strftime("%A")
+    is_peak = month in PEAK_MONTHS
+
+    # Track delays per station per time window for cascade injection
+    # key: (station_id, hour_bucket) -> list of (scheduled_time, delay, train_id)
+    station_window_delays = {}
+
+    for _, train in trains_df.iterrows():
+        tid = train["train_id"]
+        ttype = train["train_type"]
+        route = [train["origin_station_id"]]
+        if pd.notna(train["intermediate_stations"]) and train["intermediate_stations"]:
+            route += train["intermediate_stations"].split("|")
+        route.append(train["destination_station_id"])
+        route = list(dict.fromkeys(route))  # deduplicate preserving order
+
+        dep_h, dep_m = map(int, train["scheduled_departure"].split(":"))
+        segment_duration = int(
+            train["total_distance_km"] / max(train["avg_speed_kmph"], 1)
+            * 60 / max(len(route)-1, 1)
+        )
+
+        cumulative_delay = 0
+        for seg_idx, sid in enumerate(route):
+            sched_dt = current_date + timedelta(
+                hours=dep_h, minutes=dep_m + seg_idx * segment_duration
+            )
+            hour_bucket = sched_dt.hour
+
+            weather = get_weather(sid, month)
+            complexity = station_complexity.get(sid, 2)
+
+            # Check if this record should receive a cascaded delay
+            cascade_origin_id = None
+            window_key = (sid, hour_bucket // 2)  # 2-hour buckets
+            if window_key in station_window_delays:
+                for (prev_time, prev_delay, prev_train_id) in station_window_delays[window_key]:
+                    time_diff = abs((sched_dt - prev_time).total_seconds() / 60)
+                    if prev_delay > 30 and time_diff <= 90 and prev_train_id != tid:
+                        cascade_amount = int(prev_delay * random.uniform(0.3, 0.7))
+                        cumulative_delay += cascade_amount
+                        cascade_origin_id = prev_train_id
+                        break
+
+            base_delay = compute_delay(
+                ttype, sid, month, complexity, weather, is_peak
+            )
+            total_delay = cumulative_delay + base_delay
+            total_delay = max(total_delay, -10)
+
+            actual_dt = sched_dt + timedelta(minutes=total_delay)
+
+            records.append({
+                "record_id": record_id,
+                "train_id": tid,
+                "station_id": sid,
+                "scheduled_arrival": sched_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                "actual_arrival": actual_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                "delay_minutes": int(total_delay),
+                "date": current_date.strftime("%Y-%m-%d"),
+                "day_of_week": dow,
+                "month": month,
+                "is_peak_season": is_peak,
+                "weather_condition": weather,
+                "platform_number": random.randint(1, 8),
+                "halt_duration_minutes": random.randint(2, 20),
+                "cascade_origin_train_id": cascade_origin_id,
+            })
+            record_id += 1
+
+            # Register this train's delay in the window
+            if window_key not in station_window_delays:
+                station_window_delays[window_key] = []
+            station_window_delays[window_key].append(
+                (sched_dt, int(total_delay), tid)
+            )
+
+            # Propagate cumulative delay forward
+            if total_delay > 30:
+                cumulative_delay = int(total_delay * 0.4)
+            elif total_delay > 0:
+                cumulative_delay = int(total_delay * 0.1)
+            else:
+                cumulative_delay = 0
+
+running_df = pd.DataFrame(records)
+running_df.to_csv("data/running_status.csv", index=False)
+print(f"Running status: {len(running_df):,} records")
+print(f"Cascade-labeled records: "
+      f"{running_df['cascade_origin_train_id'].notna().sum():,}")
