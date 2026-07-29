@@ -6,16 +6,20 @@ done offline via scripts/ and analysis/ - the API stays fast and stateless.
 """
 import asyncio
 import json
+import logging
 import os
 from functools import lru_cache
 from pathlib import Path
-
 from typing import Optional
 
+from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import FastAPI, HTTPException, Query, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 
 from websocket_stream import event_broadcaster, handle_websocket_connection
+
+logger = logging.getLogger("railcascade")
+logging.basicConfig(level=logging.INFO)
 
 app = FastAPI(
     title="RailCascade API",
@@ -52,14 +56,36 @@ def cached_load(filename: str):
     return load_json(filename)
 
 
+def refresh_pipeline_cache():
+    """
+    Invalidates the in-process LRU cache so the next request re-reads the
+    dashboard JSON files from disk. MOCK - in production this job would
+    also trigger scripts/generate_data.py + analysis/cascade_analyzer.py
+    + scripts/precompute_dashboard_data.py against a live NTES feed.
+    """
+    cached_load.cache_clear()
+    logger.info("Pipeline cache cleared - dashboard data will reload on next request")
+
+
+scheduler = BackgroundScheduler()
+scheduler.add_job(refresh_pipeline_cache, "interval", minutes=15, id="cache_refresh")
+
+
 @app.get("/")
 def root():
     return {"service": "RailCascade API", "status": "ok", "docs": "/docs"}
 
 
 @app.on_event("startup")
-async def start_event_broadcaster():
+async def start_background_jobs():
     asyncio.create_task(event_broadcaster())
+    scheduler.start()
+    logger.info("APScheduler started - cache refresh every 15 minutes")
+
+
+@app.on_event("shutdown")
+def stop_background_jobs():
+    scheduler.shutdown(wait=False)
 
 
 @app.websocket("/ws/events")
@@ -99,6 +125,13 @@ def get_graph():
 def get_top_cascade_origins():
     """Top 10 stations that most frequently trigger cascades."""
     return cached_load("top_cascade_origins.json")
+
+
+@app.post("/api/admin/refresh-cache")
+def trigger_cache_refresh():
+    """Manually invalidates the LRU cache without waiting for the scheduled job."""
+    refresh_pipeline_cache()
+    return {"status": "cache cleared"}
 
 
 @app.get("/api/models/performance")
