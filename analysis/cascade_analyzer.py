@@ -9,7 +9,7 @@ import networkx as nx
 import json
 import os
 import joblib
-from sklearn.preprocessing import LabelEncoder
+from sklearn.preprocessing import LabelEncoder, MinMaxScaler
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import (
     accuracy_score, precision_score, recall_score,
@@ -368,6 +368,98 @@ def train_delay_regressor(reg_df: pd.DataFrame) -> tuple:
     return reg, metrics
 
 
+# -- MODEL 3: STATION RISK SCORER ----------------------------------------------
+
+RISK_WEIGHTS = {
+    "avg_delay": 0.30,
+    "betweenness": 0.25,
+    "cascade_frequency": 0.20,
+    "junction_complexity": 0.15,
+    "peak_season_factor": 0.10,
+}
+
+
+def compute_station_risk_scores(stations_df: pd.DataFrame, running_df: pd.DataFrame,
+                                  cascade_df: pd.DataFrame,
+                                  betweenness_centrality: dict) -> pd.DataFrame:
+    """Combines delay, centrality, cascade frequency and complexity into a 0-100 risk score."""
+    station_avg_delay = (
+        running_df.groupby("station_id")["delay_minutes"].mean().to_dict()
+    )
+
+    station_metrics = stations_df.copy()
+    station_metrics["avg_delay"] = station_metrics["station_id"].map(
+        station_avg_delay
+    ).fillna(0)
+    station_metrics["betweenness"] = station_metrics["station_id"].map(
+        betweenness_centrality
+    ).fillna(0)
+
+    if len(cascade_df):
+        cascade_freq_map = (
+            cascade_df.groupby("origin_station_id").size() /
+            running_df.groupby("station_id").size()
+        ).fillna(0).to_dict()
+    else:
+        cascade_freq_map = {}
+    station_metrics["cascade_frequency"] = station_metrics["station_id"].map(
+        cascade_freq_map
+    ).fillna(0)
+
+    scaler = MinMaxScaler()
+    features_for_risk = ["avg_delay", "betweenness", "cascade_frequency", "junction_complexity"]
+    norm_values = scaler.fit_transform(station_metrics[features_for_risk])
+    station_metrics[["n_avg_delay", "n_betweenness", "n_cascade_freq", "n_complexity"]] = (
+        norm_values
+    )
+    station_metrics["is_peak_factor"] = 0.5  # neutral - daily scores would vary
+
+    station_metrics["risk_score"] = (
+        RISK_WEIGHTS["avg_delay"] * station_metrics["n_avg_delay"] +
+        RISK_WEIGHTS["betweenness"] * station_metrics["n_betweenness"] +
+        RISK_WEIGHTS["cascade_frequency"] * station_metrics["n_cascade_freq"] +
+        RISK_WEIGHTS["junction_complexity"] * station_metrics["n_complexity"] +
+        RISK_WEIGHTS["peak_season_factor"] * station_metrics["is_peak_factor"]
+    ) * 100
+
+    station_metrics["risk_score"] = station_metrics["risk_score"].clip(0, 100).round(2)
+
+    return station_metrics[[
+        "station_id", "station_name", "state", "zone", "city_tier",
+        "junction_complexity", "avg_daily_trains", "lat", "lng",
+        "avg_delay", "betweenness", "cascade_frequency", "risk_score"
+    ]]
+
+
+def save_graph_for_d3(G: nx.DiGraph, risk_df: pd.DataFrame):
+    """Writes graph_nodes.json / graph_edges.json consumed by the D3 network chart."""
+    risk_map = risk_df.set_index("station_id")["risk_score"].to_dict()
+
+    graph_nodes = []
+    for nid, data in G.nodes(data=True):
+        risk = risk_map.get(nid, 50)
+        graph_nodes.append({
+            "id": nid,
+            **{k: v for k, v in data.items()},
+            "risk_score": risk,
+            "color": "#EF4444" if risk > 70 else "#F59E0B" if risk > 40 else "#22C55E",
+        })
+
+    graph_edges = []
+    for src, dst, data in G.edges(data=True):
+        graph_edges.append({
+            "source": src,
+            "target": dst,
+            **{k: v for k, v in data.items()},
+            "is_high_cascade": data.get("cascade_frequency", 0) > 0.3,
+        })
+
+    with open(f"{DATA_DIR}/dashboard/graph_nodes.json", "w") as f:
+        json.dump(graph_nodes, f, indent=2)
+    with open(f"{DATA_DIR}/dashboard/graph_edges.json", "w") as f:
+        json.dump(graph_edges, f, indent=2)
+
+
 def main():
     os.makedirs(MODELS_DIR, exist_ok=True)
     os.makedirs(f"{DATA_DIR}/dashboard", exist_ok=True)
@@ -423,9 +515,22 @@ def main():
         json.dump(model_metrics, f, indent=2)
     print(f"Model metrics saved: {DATA_DIR}/model_metrics.json")
 
+    print("\nComputing station risk scores...")
+    risk_df = compute_station_risk_scores(
+        stations_df, running_df, cascade_df, betweenness_centrality
+    )
+    risk_df.to_csv(f"{DATA_DIR}/station_risk_scores.csv", index=False)
+    top_risk = risk_df.nlargest(1, "risk_score")["station_name"].values[0]
+    print(f"Station risk scores saved")
+    print(f"  Highest risk: {top_risk}")
+
+    save_graph_for_d3(G, risk_df)
+    print("Graph nodes and edges saved for D3")
+    print("\nAnalysis complete - run precompute_dashboard_data.py next")
+
     return stations_df, trains_df, running_df, G, cascade_df, \
         degree_centrality, betweenness_centrality, pagerank, clf, clf_metrics, \
-        reg, reg_metrics
+        reg, reg_metrics, risk_df
 
 
 if __name__ == "__main__":
