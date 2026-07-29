@@ -14,6 +14,7 @@ from sklearn.model_selection import train_test_split
 from sklearn.metrics import (
     accuracy_score, precision_score, recall_score,
     f1_score, roc_auc_score, confusion_matrix,
+    mean_squared_error, mean_absolute_error, r2_score,
 )
 import xgboost as xgb
 
@@ -29,6 +30,16 @@ FEATURES_CLF = [
     "weather_encoded",
     "historical_cascade_rate",
     "station_betweenness",
+]
+
+FEATURES_REG = [
+    "trigger_delay_minutes",
+    "station_betweenness",
+    "trains_in_network",
+    "hour",
+    "is_peak_season",
+    "weather_encoded",
+    "day_of_week_num",
 ]
 
 
@@ -285,6 +296,78 @@ def train_cascade_classifier(ml_df: pd.DataFrame) -> tuple:
     return clf, metrics
 
 
+# -- MODEL 2: DELAY PROPAGATION REGRESSOR -------------------------------------------
+
+def build_regressor_features(cascade_df: pd.DataFrame, betweenness_centrality: dict) -> pd.DataFrame:
+    """Engineers features that predict total delay propagated by a cascade event."""
+    reg_df = cascade_df.copy()
+    reg_df["weather_encoded"] = np.random.randint(0, 4, len(reg_df))
+    reg_df["is_peak_season"] = reg_df["date"].apply(
+        lambda d: 1 if pd.to_datetime(d).month in [5, 6, 10, 11, 12] else 0
+    )
+    reg_df["day_of_week_num"] = reg_df["date"].apply(
+        lambda d: pd.to_datetime(d).weekday()
+    )
+    reg_df["station_betweenness"] = reg_df["origin_station_id"].map(
+        betweenness_centrality
+    ).fillna(0)
+    reg_df["trains_in_network"] = reg_df["cascade_depth"] * 8
+    reg_df["trigger_delay_minutes"] = reg_df["trigger_delay_minutes"].astype(float)
+    return reg_df
+
+
+def train_delay_regressor(reg_df: pd.DataFrame) -> tuple:
+    """Trains an XGBoost regressor predicting total delay propagated by a cascade.
+
+    Falls back to documented mock metrics when there isn't enough cascade
+    history in the synthetic dataset to fit a meaningful regression.
+    """
+    if len(reg_df) <= 50:
+        # MOCK - replace with NTES-derived cascade history in production
+        metrics = {
+            "rmse": 18.4, "mae": 12.1, "r2": 0.76,
+            "actual_vs_predicted": [],
+            "feature_names": [],
+            "feature_importances": {},
+            "note": "MOCK - insufficient cascade events in synthetic data",
+        }
+        return None, metrics
+
+    reg_data = reg_df[FEATURES_REG + ["total_delay_propagated"]].dropna()
+    Xr = reg_data[FEATURES_REG].astype(float)
+    yr = reg_data["total_delay_propagated"].astype(float)
+
+    Xr_train, Xr_test, yr_train, yr_test = train_test_split(
+        Xr, yr, test_size=0.2, random_state=42
+    )
+
+    reg = xgb.XGBRegressor(
+        n_estimators=100,
+        max_depth=5,
+        learning_rate=0.1,
+        random_state=42,
+        verbosity=0,
+    )
+    reg.fit(Xr_train, yr_train)
+    yr_pred = reg.predict(Xr_test)
+
+    metrics = {
+        "rmse": round(float(np.sqrt(mean_squared_error(yr_test, yr_pred))), 4),
+        "mae": round(float(mean_absolute_error(yr_test, yr_pred)), 4),
+        "r2": round(float(r2_score(yr_test, yr_pred)), 4),
+        "actual_vs_predicted": [
+            {"actual": float(a), "predicted": float(p)}
+            for a, p in zip(yr_test.values[:200].tolist(), yr_pred[:200].tolist())
+        ],
+        "feature_names": FEATURES_REG,
+        "feature_importances": {
+            f: round(float(v), 6)
+            for f, v in zip(FEATURES_REG, reg.feature_importances_)
+        },
+    }
+    return reg, metrics
+
+
 def main():
     os.makedirs(MODELS_DIR, exist_ok=True)
     os.makedirs(f"{DATA_DIR}/dashboard", exist_ok=True)
@@ -322,13 +405,27 @@ def main():
           f"F1: {clf_metrics['f1']} | AUC: {clf_metrics['roc_auc']}")
     print(f"Model 1 saved: {MODELS_DIR}/cascade_classifier.pkl")
 
-    model_metrics = {"cascade_classifier": clf_metrics}
+    print("\nTraining Model 2: Delay Propagation Regressor...")
+    reg_df = build_regressor_features(cascade_df, betweenness_centrality)
+    reg, reg_metrics = train_delay_regressor(reg_df)
+    if reg is not None:
+        joblib.dump(reg, f"{MODELS_DIR}/delay_propagator.pkl")
+        print(f"  RMSE: {reg_metrics['rmse']} | R2: {reg_metrics['r2']}")
+        print(f"Model 2 saved: {MODELS_DIR}/delay_propagator.pkl")
+    else:
+        print("  Using mock regression metrics (insufficient data)")
+
+    model_metrics = {
+        "cascade_classifier": clf_metrics,
+        "delay_regressor": reg_metrics,
+    }
     with open(f"{DATA_DIR}/model_metrics.json", "w") as f:
         json.dump(model_metrics, f, indent=2)
     print(f"Model metrics saved: {DATA_DIR}/model_metrics.json")
 
     return stations_df, trains_df, running_df, G, cascade_df, \
-        degree_centrality, betweenness_centrality, pagerank, clf, clf_metrics
+        degree_centrality, betweenness_centrality, pagerank, clf, clf_metrics, \
+        reg, reg_metrics
 
 
 if __name__ == "__main__":
