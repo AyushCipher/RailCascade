@@ -10,7 +10,9 @@ import os
 from functools import lru_cache
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, WebSocket
+from typing import Optional
+
+from fastapi import FastAPI, HTTPException, Query, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 
 from websocket_stream import event_broadcaster, handle_websocket_connection
@@ -103,3 +105,61 @@ def get_top_cascade_origins():
 def get_model_performance():
     """Metrics for all three ML models: classifier, regressor, risk scorer."""
     return cached_load("model_performance.json")
+
+
+RISK_THRESHOLDS = {"low": (0, 40), "medium": (40, 70), "high": (70, 85), "critical": (85, 101)}
+
+
+@app.get("/api/stations")
+def get_stations(
+    zone: Optional[str] = None,
+    risk_level: Optional[str] = Query(None, pattern="^(low|medium|high|critical)$"),
+    sort: str = Query("risk_score", pattern="^(risk_score|avg_delay|station_name)$"),
+    limit: int = Query(20, ge=1, le=40),
+    offset: int = Query(0, ge=0),
+):
+    """Paginated, filterable list of stations with risk scores, for the Risk Map page."""
+    data = cached_load("station_risk_map.json")
+
+    if zone:
+        data = [s for s in data if s.get("zone", "").upper() == zone.upper()]
+    if risk_level:
+        lo, hi = RISK_THRESHOLDS[risk_level]
+        data = [s for s in data if lo <= s.get("risk_score", 0) < hi]
+
+    reverse = sort in ["risk_score", "avg_delay"]
+    data = sorted(data, key=lambda x: x.get(sort, 0), reverse=reverse)
+
+    total = len(data)
+    page = data[offset:offset + limit]
+    return {"data": page, "total": total, "limit": limit, "offset": offset}
+
+
+@app.get("/api/stations/{station_id}")
+def get_station_detail(station_id: str):
+    """Single station's risk profile."""
+    data = cached_load("station_risk_map.json")
+    match = next((s for s in data if s["station_id"] == station_id), None)
+    if match is None:
+        raise HTTPException(status_code=404, detail=f"Station {station_id} not found")
+    return match
+
+
+@app.get("/api/cascades")
+def get_cascades(
+    origin_station_id: Optional[str] = None,
+    min_trigger_delay: int = Query(0, ge=0),
+    limit: int = Query(25, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+):
+    """Paginated, filterable list of detected cascade events."""
+    data = cached_load("cascade_events_summary.json")
+
+    if origin_station_id:
+        data = [c for c in data if c.get("origin_station_id") == origin_station_id]
+    if min_trigger_delay:
+        data = [c for c in data if c.get("trigger_delay_minutes", 0) >= min_trigger_delay]
+
+    total = len(data)
+    page = data[offset:offset + limit]
+    return {"data": page, "total": total, "limit": limit, "offset": offset}
