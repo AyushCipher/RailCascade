@@ -8,6 +8,7 @@ services:
       - ./data:/app/data
     environment:
       - DATA_DIR=/app/data/dashboard
+      - ALLOWED_ORIGINS=http://localhost:3000
     restart: unless-stopped
 
   frontend:
