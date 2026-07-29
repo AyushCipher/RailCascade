@@ -1,145 +1,220 @@
 """
 RailCascade - Cascade Analyzer
-Graph construction + ML pipeline
+Graph construction + cascade detection + ML pipeline
 SYNTHETIC DATA - for portfolio demonstration only
 """
 import pandas as pd
 import numpy as np
 import networkx as nx
 import json
-import joblib
 import os
 
-os.makedirs("models", exist_ok=True)
-os.makedirs("data/dashboard", exist_ok=True)
+DATA_DIR = "data"
+MODELS_DIR = "models"
 
-print("Loading data...")
-stations_df = pd.read_csv("data/stations.csv")
-trains_df = pd.read_csv("data/trains.csv")
-running_df = pd.read_csv("data/running_status.csv")
 
-print(f"  Running status records: {len(running_df):,}")
+def load_data(data_dir: str = DATA_DIR):
+    stations_df = pd.read_csv(f"{data_dir}/stations.csv")
+    trains_df = pd.read_csv(f"{data_dir}/trains.csv")
+    running_df = pd.read_csv(f"{data_dir}/running_status.csv")
+    return stations_df, trains_df, running_df
 
-# -- GRAPH CONSTRUCTION -----------------------------------------------------------
-print("\nBuilding NetworkX directed graph...")
-G = nx.DiGraph()
 
-station_avg_delay = (
-    running_df.groupby("station_id")["delay_minutes"]
-    .mean().to_dict()
-)
+def build_graph(stations_df: pd.DataFrame, trains_df: pd.DataFrame,
+                 running_df: pd.DataFrame) -> nx.DiGraph:
+    """Builds a directed graph of stations connected by train routes."""
+    G = nx.DiGraph()
 
-for _, row in stations_df.iterrows():
-    G.add_node(
-        row["station_id"],
-        station_name=row["station_name"],
-        junction_complexity=int(row["junction_complexity"]),
-        avg_daily_trains=int(row["avg_daily_trains"]),
-        city_tier=int(row["city_tier"]),
-        zone=row["zone"],
-        state=row["state"],
-        lat=float(row["lat"]),
-        lng=float(row["lng"]),
-        avg_delay=round(station_avg_delay.get(row["station_id"], 0), 2),
+    station_avg_delay = (
+        running_df.groupby("station_id")["delay_minutes"]
+        .mean().to_dict()
     )
 
-# Build edges from train routes
-edge_train_count = {}
-edge_delays = {}
+    for _, row in stations_df.iterrows():
+        G.add_node(
+            row["station_id"],
+            station_name=row["station_name"],
+            junction_complexity=int(row["junction_complexity"]),
+            avg_daily_trains=int(row["avg_daily_trains"]),
+            city_tier=int(row["city_tier"]),
+            zone=row["zone"],
+            state=row["state"],
+            lat=float(row["lat"]),
+            lng=float(row["lng"]),
+            avg_delay=round(station_avg_delay.get(row["station_id"], 0), 2),
+        )
 
-for _, train in trains_df.iterrows():
-    route = [train["origin_station_id"]]
-    if pd.notna(train["intermediate_stations"]) and train["intermediate_stations"]:
-        route += train["intermediate_stations"].split("|")
-    route.append(train["destination_station_id"])
-    route = list(dict.fromkeys(route))
+    edge_train_count = {}
+    edge_delays = {}
 
-    for i in range(len(route) - 1):
-        src, dst = route[i], route[i+1]
-        if src not in G.nodes or dst not in G.nodes:
-            continue
-        key = (src, dst)
-        edge_train_count[key] = edge_train_count.get(key, 0) + 1
+    for _, train in trains_df.iterrows():
+        route = [train["origin_station_id"]]
+        if pd.notna(train["intermediate_stations"]) and train["intermediate_stations"]:
+            route += train["intermediate_stations"].split("|")
+        route.append(train["destination_station_id"])
+        route = list(dict.fromkeys(route))
 
-        route_delays = running_df[
-            (running_df["train_id"] == train["train_id"]) &
-            (running_df["station_id"] == dst)
-        ]["delay_minutes"].mean()
+        for i in range(len(route) - 1):
+            src, dst = route[i], route[i + 1]
+            if src not in G.nodes or dst not in G.nodes:
+                continue
+            key = (src, dst)
+            edge_train_count[key] = edge_train_count.get(key, 0) + 1
 
-        if key not in edge_delays:
-            edge_delays[key] = []
-        if not np.isnan(route_delays):
-            edge_delays[key].append(route_delays)
+            route_delays = running_df[
+                (running_df["train_id"] == train["train_id"]) &
+                (running_df["station_id"] == dst)
+            ]["delay_minutes"].mean()
 
-# Cascade frequency per edge
-cascade_counts = running_df[
-    running_df["cascade_origin_train_id"].notna()
-].groupby("station_id").size().to_dict()
-total_counts = running_df.groupby("station_id").size().to_dict()
+            edge_delays.setdefault(key, [])
+            if not np.isnan(route_delays):
+                edge_delays[key].append(route_delays)
 
-for (src, dst), count in edge_train_count.items():
-    avg_d = np.mean(edge_delays.get((src, dst), [0]))
-    dst_cascades = cascade_counts.get(dst, 0)
-    dst_total = total_counts.get(dst, 1)
-    cascade_freq = round(dst_cascades / max(dst_total, 1), 4)
+    cascade_counts = running_df[
+        running_df["cascade_origin_train_id"].notna()
+    ].groupby("station_id").size().to_dict()
+    total_counts = running_df.groupby("station_id").size().to_dict()
 
-    G.add_edge(
-        src, dst,
-        train_count=count,
-        avg_delay_on_route=round(float(avg_d), 2),
-        cascade_frequency=cascade_freq,
-        weight=float(avg_d),
+    for (src, dst), count in edge_train_count.items():
+        avg_d = np.mean(edge_delays.get((src, dst), [0]))
+        dst_cascades = cascade_counts.get(dst, 0)
+        dst_total = total_counts.get(dst, 1)
+        cascade_freq = round(dst_cascades / max(dst_total, 1), 4)
+
+        G.add_edge(
+            src, dst,
+            train_count=count,
+            avg_delay_on_route=round(float(avg_d), 2),
+            cascade_frequency=cascade_freq,
+            weight=float(avg_d),
+        )
+
+    return G
+
+
+def compute_centrality(G: nx.DiGraph):
+    """Returns (degree, betweenness, pagerank) dicts and writes them onto node attrs."""
+    degree_centrality = nx.degree_centrality(G)
+    betweenness_centrality = nx.betweenness_centrality(G, normalized=True)
+    pagerank = nx.pagerank(G, alpha=0.85)
+
+    for nid in G.nodes:
+        G.nodes[nid]["degree_centrality"] = round(degree_centrality[nid], 6)
+        G.nodes[nid]["betweenness_centrality"] = round(betweenness_centrality[nid], 6)
+        G.nodes[nid]["pagerank"] = round(pagerank[nid], 6)
+
+    return degree_centrality, betweenness_centrality, pagerank
+
+
+def compute_graph_metrics(G: nx.DiGraph, degree_centrality, betweenness_centrality,
+                           pagerank, running_df: pd.DataFrame) -> dict:
+    station_scores = {
+        nid: betweenness_centrality[nid] * G.nodes[nid]["avg_delay"]
+        for nid in G.nodes
+    }
+    top_10_origins = sorted(
+        station_scores, key=station_scores.get, reverse=True
+    )[:10]
+
+    in_cascade = {}
+    for src, dst, data in G.edges(data=True):
+        in_cascade[dst] = in_cascade.get(dst, 0) + data["cascade_frequency"]
+    top_10_affected = sorted(in_cascade, key=in_cascade.get, reverse=True)[:10]
+
+    try:
+        avg_clustering = nx.average_clustering(G.to_undirected())
+    except Exception:
+        avg_clustering = 0.0
+
+    cascade_record_count = int(running_df["cascade_origin_train_id"].notna().sum())
+
+    return {
+        "degree_centrality": {k: round(v, 6) for k, v in degree_centrality.items()},
+        "betweenness_centrality": {k: round(v, 6) for k, v in betweenness_centrality.items()},
+        "pagerank": {k: round(v, 6) for k, v in pagerank.items()},
+        "top_10_cascade_origin_stations": top_10_origins,
+        "top_10_most_affected_stations": top_10_affected,
+        "network_density": round(nx.density(G), 6),
+        "average_clustering_coefficient": round(avg_clustering, 6),
+        "longest_cascade_chain": int(
+            cascade_record_count / max(cascade_record_count / 10, 1)
+        ) if cascade_record_count else 0,
+    }
+
+
+# -- CASCADE DETECTION --------------------------------------------------------------
+
+def detect_cascades(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Identify cascade events: a delay > 30min at station X that is
+    followed by correlated delays (>15min) in 2+ subsequent trains
+    at the same station within a 90-minute window.
+    """
+    df = df.copy()
+    df["scheduled_arrival"] = pd.to_datetime(df["scheduled_arrival"])
+    df = df.sort_values(["station_id", "scheduled_arrival"])
+
+    cascade_events = []
+
+    for station_id, group in df.groupby("station_id"):
+        group = group.reset_index(drop=True)
+        for _, row in group.iterrows():
+            if row["delay_minutes"] <= 30:
+                continue
+            trigger_time = row["scheduled_arrival"]
+            window_end = trigger_time + pd.Timedelta(minutes=90)
+            subsequent = group[
+                (group["scheduled_arrival"] > trigger_time) &
+                (group["scheduled_arrival"] <= window_end) &
+                (group["train_id"] != row["train_id"])
+            ]
+            affected = subsequent[subsequent["delay_minutes"] > 15]
+            if len(affected) >= 2:
+                cascade_events.append({
+                    "origin_train_id": row["train_id"],
+                    "origin_station_id": station_id,
+                    "trigger_delay_minutes": int(row["delay_minutes"]),
+                    "affected_trains": "|".join(
+                        affected["train_id"].astype(str).tolist()
+                    ),
+                    "total_delay_propagated": int(affected["delay_minutes"].sum()),
+                    "cascade_depth": len(affected),
+                    "date": str(row["date"]),
+                    "hour": trigger_time.hour,
+                })
+    return pd.DataFrame(cascade_events)
+
+
+def main():
+    os.makedirs(MODELS_DIR, exist_ok=True)
+    os.makedirs(f"{DATA_DIR}/dashboard", exist_ok=True)
+
+    print("Loading data...")
+    stations_df, trains_df, running_df = load_data()
+    print(f"  Running status records: {len(running_df):,}")
+
+    print("\nBuilding NetworkX directed graph...")
+    G = build_graph(stations_df, trains_df, running_df)
+    print(f"  Graph: {G.number_of_nodes()} nodes, {G.number_of_edges()} edges")
+
+    print("Computing centrality metrics...")
+    degree_centrality, betweenness_centrality, pagerank = compute_centrality(G)
+
+    graph_metrics = compute_graph_metrics(
+        G, degree_centrality, betweenness_centrality, pagerank, running_df
     )
+    with open(f"{DATA_DIR}/graph_metrics.json", "w") as f:
+        json.dump(graph_metrics, f, indent=2)
+    print("Graph metrics saved")
 
-print(f"  Graph: {G.number_of_nodes()} nodes, {G.number_of_edges()} edges")
+    print("\nDetecting cascade events...")
+    cascade_df = detect_cascades(running_df)
+    cascade_df.to_csv(f"{DATA_DIR}/cascade_events.csv", index=False)
+    print(f"Cascade events detected: {len(cascade_df):,}")
 
-# -- CENTRALITY METRICS -------------------------------------------------------------
-print("Computing centrality metrics...")
-degree_centrality      = nx.degree_centrality(G)
-betweenness_centrality = nx.betweenness_centrality(G, normalized=True)
-pagerank               = nx.pagerank(G, alpha=0.85)
+    return stations_df, trains_df, running_df, G, cascade_df, \
+        degree_centrality, betweenness_centrality, pagerank
 
-# Store back on nodes
-for nid in G.nodes:
-    G.nodes[nid]["degree_centrality"]      = round(degree_centrality[nid], 6)
-    G.nodes[nid]["betweenness_centrality"] = round(betweenness_centrality[nid], 6)
-    G.nodes[nid]["pagerank"]               = round(pagerank[nid], 6)
 
-# Top cascade origin stations (betweenness x avg_delay)
-station_scores = {
-    nid: betweenness_centrality[nid] * G.nodes[nid]["avg_delay"]
-    for nid in G.nodes
-}
-top_10_origins = sorted(
-    station_scores, key=station_scores.get, reverse=True
-)[:10]
-
-# Most affected: highest in-degree cascade frequency
-in_cascade = {}
-for src, dst, data in G.edges(data=True):
-    in_cascade[dst] = in_cascade.get(dst, 0) + data["cascade_frequency"]
-top_10_affected = sorted(in_cascade, key=in_cascade.get, reverse=True)[:10]
-
-try:
-    avg_clustering = nx.average_clustering(G.to_undirected())
-except Exception:
-    avg_clustering = 0.0
-
-cascade_record_count = int(running_df["cascade_origin_train_id"].notna().sum())
-
-graph_metrics = {
-    "degree_centrality": {k: round(v, 6) for k, v in degree_centrality.items()},
-    "betweenness_centrality": {k: round(v, 6) for k, v in betweenness_centrality.items()},
-    "pagerank": {k: round(v, 6) for k, v in pagerank.items()},
-    "top_10_cascade_origin_stations": top_10_origins,
-    "top_10_most_affected_stations": top_10_affected,
-    "network_density": round(nx.density(G), 6),
-    "average_clustering_coefficient": round(avg_clustering, 6),
-    "longest_cascade_chain": int(
-        cascade_record_count / max(cascade_record_count / 10, 1)
-    ) if cascade_record_count else 0,
-}
-
-with open("data/graph_metrics.json", "w") as f:
-    json.dump(graph_metrics, f, indent=2)
-print("Graph metrics saved")
+if __name__ == "__main__":
+    main()
