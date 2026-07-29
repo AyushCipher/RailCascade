@@ -1,8 +1,6 @@
 import { useEffect, useState } from "react";
 import axios from "axios";
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
-
 interface UseApiState<T> {
   data: T | null;
   loading: boolean;
@@ -10,33 +8,32 @@ interface UseApiState<T> {
 }
 
 /**
- * Generic GET-and-cache-in-state hook for the RailCascade API.
- * Centralized request building/error handling lands in api/client.ts;
- * this hook is the shared plumbing every page uses to call it.
+ * Runs an api/client.ts fetcher and tracks its data/loading/error state.
+ * Pass `null` to skip fetching (e.g. while a dependency isn't ready yet).
  */
-export function useApi<T>(path: string | null, params?: Record<string, unknown>): UseApiState<T> {
+export function useApi<T>(
+  fetcher: (() => Promise<T>) | null,
+  deps: unknown[] = []
+): UseApiState<T> {
   const [state, setState] = useState<UseApiState<T>>({
     data: null,
-    loading: path !== null,
+    loading: fetcher !== null,
     error: null,
   });
 
   useEffect(() => {
-    if (!path) return;
+    if (!fetcher) return;
     let cancelled = false;
 
     setState((prev) => ({ ...prev, loading: true, error: null }));
 
-    axios
-      .get<T>(`${API_BASE_URL}${path}`, { params })
-      .then((res) => {
-        if (!cancelled) setState({ data: res.data, loading: false, error: null });
+    fetcher()
+      .then((data) => {
+        if (!cancelled) setState({ data, loading: false, error: null });
       })
       .catch((err) => {
         if (!cancelled) {
-          const message = axios.isAxiosError(err)
-            ? err.message
-            : "Failed to load data";
+          const message = axios.isAxiosError(err) ? err.message : "Failed to load data";
           setState({ data: null, loading: false, error: message });
         }
       });
@@ -45,9 +42,7 @@ export function useApi<T>(path: string | null, params?: Record<string, unknown>)
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [path, JSON.stringify(params)]);
+  }, deps);
 
   return state;
 }
-
-export { API_BASE_URL };

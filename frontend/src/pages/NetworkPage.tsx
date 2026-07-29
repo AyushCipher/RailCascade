@@ -3,11 +3,12 @@ import { AlertTriangle, Radio } from "lucide-react";
 
 import { useApi } from "../hooks/useApi";
 import { useWebSocket } from "../hooks/useWebSocket";
+import { getGraph } from "../api/client";
 import CascadeNetwork from "../components/charts/CascadeNetwork";
 import Skeleton from "../components/ui/Skeleton";
 import EmptyState from "../components/ui/EmptyState";
 import Badge, { riskTone } from "../components/ui/Badge";
-import type { GraphNode, GraphResponse, LiveEvent } from "../types";
+import type { GraphNode, LiveEvent } from "../types";
 
 const PULSE_WINDOW_MS = 6000;
 
@@ -18,7 +19,7 @@ const EVENT_LABEL: Record<LiveEvent["event_type"], string> = {
 };
 
 export default function NetworkPage() {
-  const { data, loading, error } = useApi<GraphResponse>("/api/graph");
+  const { data, loading, error } = useApi(getGraph, []);
   const [selected, setSelected] = useState<GraphNode | null>(null);
   const { events, connected } = useWebSocket<LiveEvent>("/ws/events");
 

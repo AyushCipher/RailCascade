@@ -1,16 +1,16 @@
 import { AlertTriangle } from "lucide-react";
 
 import { useApi } from "../hooks/useApi";
+import { getGraph, getModelPerformance } from "../api/client";
 import SimulatorPanel from "../components/simulator/SimulatorPanel";
 import Skeleton from "../components/ui/Skeleton";
 import EmptyState from "../components/ui/EmptyState";
-import type { GraphResponse, ModelPerformance } from "../types";
 
 export default function SimulatorPage() {
   const { data: graph, loading: graphLoading, error: graphError } =
-    useApi<GraphResponse>("/api/graph");
+    useApi(getGraph, []);
   const { data: models, loading: modelsLoading, error: modelsError } =
-    useApi<ModelPerformance>("/api/models/performance");
+    useApi(getModelPerformance, []);
 
   const error = graphError || modelsError;
   const loading = graphLoading || modelsLoading;

@@ -1,13 +1,13 @@
 import { AlertTriangle } from "lucide-react";
 
 import { useApi } from "../hooks/useApi";
+import { getHeatmap } from "../api/client";
 import DelayHeatmap from "../components/charts/DelayHeatmap";
 import Skeleton from "../components/ui/Skeleton";
 import EmptyState from "../components/ui/EmptyState";
-import type { HeatmapRow } from "../types";
 
 export default function HeatmapPage() {
-  const { data, loading, error } = useApi<HeatmapRow[]>("/api/heatmap");
+  const { data, loading, error } = useApi(getHeatmap, []);
 
   if (error) {
     return (

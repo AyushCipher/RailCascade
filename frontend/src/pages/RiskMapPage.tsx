@@ -2,11 +2,11 @@ import { useMemo, useState } from "react";
 import { AlertTriangle } from "lucide-react";
 
 import { useApi } from "../hooks/useApi";
+import { getStations, type StationsQuery } from "../api/client";
 import IndiaMap from "../components/charts/IndiaMap";
 import Badge, { riskTone } from "../components/ui/Badge";
 import Skeleton from "../components/ui/Skeleton";
 import EmptyState from "../components/ui/EmptyState";
-import type { PaginatedResponse, StationRisk } from "../types";
 
 const ZONES = [
   "NR", "CR", "ER", "SR", "SWR", "SCR", "WR", "NWR", "ECR", "WCR",
@@ -27,19 +27,19 @@ export default function RiskMapPage() {
   const [sort, setSort] = useState("risk_score");
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
-  const params = useMemo(
+  const params = useMemo<StationsQuery>(
     () => ({
       ...(zone && { zone }),
-      ...(riskLevel && { risk_level: riskLevel }),
-      sort,
+      ...(riskLevel && { risk_level: riskLevel as StationsQuery["risk_level"] }),
+      sort: sort as StationsQuery["sort"],
       limit: 40,
     }),
     [zone, riskLevel, sort]
   );
 
-  const { data, loading, error } = useApi<PaginatedResponse<StationRisk>>(
-    "/api/stations",
-    params
+  const { data, loading, error } = useApi(
+    () => getStations(params),
+    [zone, riskLevel, sort]
   );
 
   const selected = data?.data.find((s) => s.station_id === selectedId) ?? null;

@@ -13,10 +13,10 @@ import {
 import { AlertTriangle, Target, TrendingUp, Gauge } from "lucide-react";
 
 import { useApi } from "../hooks/useApi";
+import { getModelPerformance } from "../api/client";
 import StatCard from "../components/ui/StatCard";
 import Skeleton from "../components/ui/Skeleton";
 import EmptyState from "../components/ui/EmptyState";
-import type { ModelPerformance } from "../types";
 
 function FeatureImportanceChart({ importances }: { importances: Record<string, number> }) {
   const data = Object.entries(importances)
@@ -42,7 +42,7 @@ function FeatureImportanceChart({ importances }: { importances: Record<string, n
 }
 
 export default function ModelsPage() {
-  const { data, loading, error } = useApi<ModelPerformance>("/api/models/performance");
+  const { data, loading, error } = useApi(getModelPerformance, []);
 
   if (error) {
     return (

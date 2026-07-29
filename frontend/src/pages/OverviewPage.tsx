@@ -16,12 +16,13 @@ import {
 import { Clock, GitBranch, AlertTriangle, TrendingUp } from "lucide-react";
 
 import { useApi } from "../hooks/useApi";
+import { getOverview, getTrends } from "../api/client";
 import StatCard from "../components/ui/StatCard";
 import Badge from "../components/ui/Badge";
 import { SkeletonGrid } from "../components/ui/Skeleton";
 import Skeleton from "../components/ui/Skeleton";
 import EmptyState from "../components/ui/EmptyState";
-import type { OverviewStats, TrendsResponse } from "../types";
+import type { OverviewStats } from "../types";
 
 const PIE_COLORS = ["#38BDF8", "#F59E0B", "#EF4444", "#A855F7", "#22C55E", "#64748B"];
 
@@ -34,8 +35,8 @@ const RISK_BADGE_TONE: Record<OverviewStats["network_risk_level"], "low" | "medi
 
 export default function OverviewPage() {
   const { data: overview, loading: overviewLoading, error: overviewError } =
-    useApi<OverviewStats>("/api/overview");
-  const { data: trends, loading: trendsLoading } = useApi<TrendsResponse>("/api/trends");
+    useApi<OverviewStats>(getOverview, []);
+  const { data: trends, loading: trendsLoading } = useApi(getTrends, []);
 
   if (overviewError) {
     return (
