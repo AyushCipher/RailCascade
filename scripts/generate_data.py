@@ -174,7 +174,7 @@ station_complexity = {
     r["station_id"]: r["junction_complexity"] for _, r in stations_df.iterrows()
 }
 
-START_DATE = datetime(2024, 1, 1)
+START_DATE = datetime(2023, 9, 15)  # Sep-Dec window covers monsoon, cyclone, fog and peak season
 records = []
 record_id = 1
 PEAK_MONTHS = {5, 6, 10, 11, 12}
