@@ -8,9 +8,28 @@ import numpy as np
 import networkx as nx
 import json
 import os
+import joblib
+from sklearn.preprocessing import LabelEncoder
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import (
+    accuracy_score, precision_score, recall_score,
+    f1_score, roc_auc_score, confusion_matrix,
+)
+import xgboost as xgb
 
 DATA_DIR = "data"
 MODELS_DIR = "models"
+
+FEATURES_CLF = [
+    "delay_minutes",
+    "train_priority_class",
+    "junction_complexity_at_station",
+    "hour_of_day",
+    "is_peak_season",
+    "weather_encoded",
+    "historical_cascade_rate",
+    "station_betweenness",
+]
 
 
 def load_data(data_dir: str = DATA_DIR):
@@ -185,6 +204,87 @@ def detect_cascades(df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(cascade_events)
 
 
+# -- MODEL 1: CASCADE ORIGIN CLASSIFIER --------------------------------------------
+
+def build_classifier_features(running_df: pd.DataFrame, trains_df: pd.DataFrame,
+                               stations_df: pd.DataFrame, cascade_df: pd.DataFrame,
+                               betweenness_centrality: dict) -> pd.DataFrame:
+    """Engineers features used to predict whether a delayed train will trigger a cascade."""
+    df = running_df.copy()
+
+    le_weather = LabelEncoder()
+    df["weather_encoded"] = le_weather.fit_transform(df["weather_condition"])
+
+    df["scheduled_arrival_dt"] = pd.to_datetime(df["scheduled_arrival"])
+    df["hour_of_day"] = df["scheduled_arrival_dt"].dt.hour
+
+    if len(cascade_df):
+        cascade_rate_by_station = (
+            cascade_df.groupby("origin_station_id").size() /
+            df.groupby("station_id").size()
+        ).fillna(0).to_dict()
+    else:
+        cascade_rate_by_station = {}
+
+    train_priority = trains_df.set_index("train_id")["priority_class"].to_dict()
+    df["train_priority_class"] = df["train_id"].map(train_priority).fillna(3)
+
+    station_complexity_map = stations_df.set_index("station_id")["junction_complexity"].to_dict()
+    df["junction_complexity_at_station"] = df["station_id"].map(
+        station_complexity_map
+    ).fillna(2)
+
+    df["station_betweenness"] = df["station_id"].map(betweenness_centrality).fillna(0)
+    df["historical_cascade_rate"] = df["station_id"].map(cascade_rate_by_station).fillna(0)
+
+    cascade_triggers = set(cascade_df["origin_train_id"].astype(str).tolist()) \
+        if len(cascade_df) else set()
+    df["will_cause_cascade"] = (
+        df["train_id"].astype(str).isin(cascade_triggers) &
+        (df["delay_minutes"] > 30)
+    ).astype(int)
+
+    return df
+
+
+def train_cascade_classifier(ml_df: pd.DataFrame) -> tuple:
+    """Trains an XGBoost classifier that predicts cascade-triggering delays."""
+    data = ml_df[FEATURES_CLF + ["will_cause_cascade"]].dropna()
+    X = data[FEATURES_CLF].astype(float)
+    y = data["will_cause_cascade"]
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.2, random_state=42, stratify=y
+    )
+
+    clf = xgb.XGBClassifier(
+        n_estimators=100,
+        max_depth=6,
+        learning_rate=0.1,
+        eval_metric="logloss",
+        random_state=42,
+        verbosity=0,
+    )
+    clf.fit(X_train, y_train)
+    y_pred = clf.predict(X_test)
+    y_prob = clf.predict_proba(X_test)[:, 1]
+
+    metrics = {
+        "accuracy": round(float(accuracy_score(y_test, y_pred)), 4),
+        "precision": round(float(precision_score(y_test, y_pred, zero_division=0)), 4),
+        "recall": round(float(recall_score(y_test, y_pred, zero_division=0)), 4),
+        "f1": round(float(f1_score(y_test, y_pred, zero_division=0)), 4),
+        "roc_auc": round(float(roc_auc_score(y_test, y_prob)), 4),
+        "confusion_matrix": confusion_matrix(y_test, y_pred).tolist(),
+        "feature_importances": {
+            f: round(float(v), 6)
+            for f, v in zip(FEATURES_CLF, clf.feature_importances_)
+        },
+        "feature_names": FEATURES_CLF,
+    }
+    return clf, metrics
+
+
 def main():
     os.makedirs(MODELS_DIR, exist_ok=True)
     os.makedirs(f"{DATA_DIR}/dashboard", exist_ok=True)
@@ -212,8 +312,23 @@ def main():
     cascade_df.to_csv(f"{DATA_DIR}/cascade_events.csv", index=False)
     print(f"Cascade events detected: {len(cascade_df):,}")
 
+    print("\nTraining Model 1: Cascade Origin Classifier...")
+    ml_df = build_classifier_features(
+        running_df, trains_df, stations_df, cascade_df, betweenness_centrality
+    )
+    clf, clf_metrics = train_cascade_classifier(ml_df)
+    joblib.dump(clf, f"{MODELS_DIR}/cascade_classifier.pkl")
+    print(f"  Accuracy: {clf_metrics['accuracy']} | "
+          f"F1: {clf_metrics['f1']} | AUC: {clf_metrics['roc_auc']}")
+    print(f"Model 1 saved: {MODELS_DIR}/cascade_classifier.pkl")
+
+    model_metrics = {"cascade_classifier": clf_metrics}
+    with open(f"{DATA_DIR}/model_metrics.json", "w") as f:
+        json.dump(model_metrics, f, indent=2)
+    print(f"Model metrics saved: {DATA_DIR}/model_metrics.json")
+
     return stations_df, trains_df, running_df, G, cascade_df, \
-        degree_centrality, betweenness_centrality, pagerank
+        degree_centrality, betweenness_centrality, pagerank, clf, clf_metrics
 
 
 if __name__ == "__main__":
