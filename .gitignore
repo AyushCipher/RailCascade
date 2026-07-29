@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pkl
+*.egg-info/
+.env
+venv/
+.venv/
+
+# Data (generated at runtime)
+data/stations.csv
+data/trains.csv
+data/running_status.csv
+data/cascade_events.csv
+data/station_risk_scores.csv
+data/graph_metrics.json
+data/model_metrics.json
+data/dashboard/*.json
+
+# Node
+node_modules/
+dist/
+.DS_Store
+
+# IDE
+.idea/
+.vscode/
+*.swp
