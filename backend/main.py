@@ -4,12 +4,16 @@ Serves precomputed JSON files as REST API endpoints.
 All heavy computation (data generation, graph analysis, ML training) is
 done offline via scripts/ and analysis/ - the API stays fast and stateless.
 """
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from functools import lru_cache
-from pathlib import Path
+import asyncio
 import json
 import os
+from functools import lru_cache
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, WebSocket
+from fastapi.middleware.cors import CORSMiddleware
+
+from websocket_stream import event_broadcaster, handle_websocket_connection
 
 app = FastAPI(
     title="RailCascade API",
@@ -49,6 +53,17 @@ def cached_load(filename: str):
 @app.get("/")
 def root():
     return {"service": "RailCascade API", "status": "ok", "docs": "/docs"}
+
+
+@app.on_event("startup")
+async def start_event_broadcaster():
+    asyncio.create_task(event_broadcaster())
+
+
+@app.websocket("/ws/events")
+async def websocket_events(websocket: WebSocket):
+    """Live stream of synthetic delay/cascade events for the Network page."""
+    await handle_websocket_connection(websocket)
 
 
 @app.get("/api/overview")
